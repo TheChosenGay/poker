@@ -1,24 +1,24 @@
 package p2p
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net"
 )
 
-type Peer struct {
-	conn net.Conn
-}
+type GameVariant int
 
-func (p *Peer) Send(msg []byte) error {
-	_, err := p.conn.Write(msg)
-	if err != nil {
-		return err
-	}
-	return nil
-}
+const (
+	TexasHoldem GameVariant = iota
+	Other
+)
 
 type ServerOpts struct {
-	ListenAddr string
+	Version     string
+	GameVariant GameVariant
+	ListenAddr  string
 }
 
 type Server struct {
@@ -30,92 +30,117 @@ type Server struct {
 	peers     map[net.Addr]*Peer
 	addPeerCh chan *Peer // channel substitutes for the mutex.
 	delPeerCh chan *Peer
+
+	msgCh chan *Message
+
+	transport *TCPTransport
 }
 
 func NewServer(opts ServerOpts) *Server {
-	return &Server{
+	s := &Server{
 		opts:      opts,
 		peers:     make(map[net.Addr]*Peer),
 		addPeerCh: make(chan *Peer),
 		delPeerCh: make(chan *Peer),
 	}
+
+	s.transport = NewTCPTransport(opts.ListenAddr, s.handlePeer)
+	return s
 }
 
 func (s *Server) Start() {
 	go s.loop()
-
-	if err := s.listen(); err != nil {
+	if err := s.transport.ListenAndServe(); err != nil {
 		panic(err)
 	}
-	fmt.Println("server is running on", s.opts.ListenAddr)
-	s.acceptLoop()
 }
 
 func (s *Server) Connect(addr string) error {
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		panic(err)
 		return err
 	}
 	peer := &Peer{
-		conn: conn,
+		conn:     conn,
+		outBound: false,
 	}
-	peer.Send([]byte("Hello, I'm a new peer"))
 	s.handlePeer(peer)
 	return nil
-}
-
-func (s *Server) listen() error {
-	listener, err := net.Listen("tcp", s.opts.ListenAddr)
-	if err != nil {
-		return err
-	}
-	s.listener = listener
-	return nil
-}
-
-func (s *Server) acceptLoop() {
-	for {
-		conn, err := s.listener.Accept()
-		if err != nil {
-			fmt.Println("accept error", err)
-			continue
-		}
-
-		peer := &Peer{
-			conn: conn,
-		}
-		peer.Send([]byte("Welcome to the server"))
-
-		go s.handlePeer(peer)
-	}
 }
 
 func (s *Server) loop() {
 	for {
 		select {
 		case peer := <-s.addPeerCh:
-			fmt.Printf("server[%s] new peer joined: %s\n", s.opts.ListenAddr, peer.conn.RemoteAddr())
+			if err := s.sendHandshake(peer); err != nil {
+				log.Println("send handshake error", err)
+				s.delPeerCh <- peer
+				continue
+			}
+			if err := s.handshake(peer); err != nil {
+				log.Println("handshake error", err)
+				peer.Send([]byte("handshake failed, error: " + err.Error()))
+				s.delPeerCh <- peer
+				continue
+			}
+			fmt.Printf("handshake success, server[%s] new peer joined: %s\n", s.opts.ListenAddr, peer.conn.RemoteAddr())
 			s.peers[peer.conn.RemoteAddr()] = peer
+			// peer start to read loop
+			if err := peer.ReadLoop(s.msgCh); err != nil {
+				log.Println("read loop error", err)
+			}
 		case peer := <-s.delPeerCh:
 			delete(s.peers, peer.conn.RemoteAddr())
 			fmt.Printf("peer %s: left.", peer.conn.RemoteAddr())
 			peer.conn.Close()
+		case msg := <-s.msgCh:
+			if err := s.handleMsg(msg); err != nil {
+				continue
+			}
 		}
 	}
 
 }
 
+type HandshakeMsg struct {
+	Version     string      `json:"version"`
+	GameVariant GameVariant `json:"game_variant"`
+}
+
+func (s *Server) sendHandshake(peer *Peer) error {
+	hsMsg := &HandshakeMsg{
+		Version:     s.opts.Version,
+		GameVariant: s.opts.GameVariant,
+	}
+	if err := json.NewEncoder(peer.conn).Encode(hsMsg); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) handshake(peer *Peer) error {
+	hsMsg := &HandshakeMsg{}
+	if err := json.NewDecoder(peer.conn).Decode(hsMsg); err != nil {
+		return err
+	}
+	if hsMsg.Version != s.opts.Version {
+		return fmt.Errorf("Handshake failed, version mismatch: %s != %s", hsMsg.Version, s.opts.Version)
+	}
+	if hsMsg.GameVariant != s.opts.GameVariant {
+		return fmt.Errorf("Handshake failed, game variant mismatch: %d != %d", hsMsg.GameVariant, s.opts.GameVariant)
+	}
+	return nil
+}
+
+func (c *Server) handleMsg(msg *Message) error {
+	pMsg, err := io.ReadAll(msg.Payload)
+	if err != nil {
+		return err
+	}
+	log.Printf("received message from %s: %s", msg.From, string(pMsg))
+	return nil
+}
+
 func (s *Server) handlePeer(peer *Peer) {
 	s.addPeerCh <- peer
-	buf := make([]byte, 1024)
-	for {
-		n, err := peer.conn.Read(buf)
-		if err != nil {
-			fmt.Println("read error", err)
-			break
-		}
-		fmt.Printf("received from %s  messsages: %s\n", peer.conn.RemoteAddr(), string(buf[:n]))
-	}
-	s.delPeerCh <- peer
 }
