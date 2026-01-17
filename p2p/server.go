@@ -6,6 +6,8 @@ import (
 	"io"
 	"log"
 	"net"
+
+	"github.com/sirupsen/logrus"
 )
 
 type GameVariant int
@@ -62,7 +64,7 @@ func (s *Server) Connect(addr string) error {
 	}
 	peer := &Peer{
 		conn:     conn,
-		outBound: false,
+		outBound: true,
 	}
 	s.handlePeer(peer)
 	return nil
@@ -83,7 +85,6 @@ func (s *Server) loop() {
 				s.delPeerCh <- peer
 				continue
 			}
-			fmt.Printf("handshake success, server[%s] new peer joined: %s\n", s.opts.ListenAddr, peer.conn.RemoteAddr())
 			s.peers[peer.conn.RemoteAddr()] = peer
 			// peer start to read loop
 			if err := peer.ReadLoop(s.msgCh); err != nil {
@@ -129,6 +130,12 @@ func (s *Server) handshake(peer *Peer) error {
 	if hsMsg.GameVariant != s.opts.GameVariant {
 		return fmt.Errorf("Handshake failed, game variant mismatch: %d != %d", hsMsg.GameVariant, s.opts.GameVariant)
 	}
+
+	logrus.WithField("handshake", logrus.Fields{
+		"remote_addr": peer.conn.RemoteAddr().String(),
+		"version":     hsMsg.Version,
+		"gamevariant": hsMsg.GameVariant,
+	}).Info(fmt.Sprintf("server: %s, handshake success. peer joined.", s.opts.ListenAddr))
 	return nil
 }
 

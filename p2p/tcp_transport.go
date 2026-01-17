@@ -69,7 +69,7 @@ func (t *TCPTransport) ListenAndServe() error {
 		}
 		peer := &Peer{
 			conn:     conn,
-			outBound: true,
+			outBound: false,
 		}
 		go t.peerHandler(peer)
 	}
