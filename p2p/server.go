@@ -21,6 +21,7 @@ type ServerOpts struct {
 	Version     string
 	GameVariant GameVariant
 	ListenAddr  string
+	GameState   GameState
 }
 
 type Server struct {
@@ -75,12 +76,20 @@ func (s *Server) loop() {
 		select {
 		case peer := <-s.addPeerCh:
 			if err := s.sendHandshake(peer); err != nil {
-				log.Println("send handshake error", err)
+				logrus.WithField("send handshake", logrus.Fields{
+					"listen_addr": s.opts.ListenAddr,
+					"remote_addr": peer.conn.RemoteAddr().String(),
+					"error":       err,
+				}).Error("send handshake error")
 				s.delPeerCh <- peer
 				continue
 			}
 			if err := s.handshake(peer); err != nil {
-				log.Println("handshake error", err)
+				logrus.WithField("handshake error", logrus.Fields{
+					"listen_addr": s.opts.ListenAddr,
+					"remote_addr": peer.conn.RemoteAddr().String(),
+					"error":       err,
+				}).Error("handshake error")
 				peer.Send([]byte("handshake failed, error: " + err.Error()))
 				s.delPeerCh <- peer
 				continue
@@ -106,12 +115,14 @@ func (s *Server) loop() {
 type HandshakeMsg struct {
 	Version     string      `json:"version"`
 	GameVariant GameVariant `json:"game_variant"`
+	GameState   GameState   `json:"game_state"`
 }
 
 func (s *Server) sendHandshake(peer *Peer) error {
 	hsMsg := &HandshakeMsg{
 		Version:     s.opts.Version,
 		GameVariant: s.opts.GameVariant,
+		GameState:   s.opts.GameState,
 	}
 	if err := json.NewEncoder(peer.conn).Encode(hsMsg); err != nil {
 		return err
@@ -129,6 +140,10 @@ func (s *Server) handshake(peer *Peer) error {
 	}
 	if hsMsg.GameVariant != s.opts.GameVariant {
 		return fmt.Errorf("Handshake failed, game variant mismatch: %d != %d", hsMsg.GameVariant, s.opts.GameVariant)
+	}
+
+	if s.opts.GameState.Status != GameStatusWaiting || hsMsg.GameState.Status != GameStatusWaiting {
+		return fmt.Errorf("handshake failed, game state must be waiting:: %s != %s", s.opts.GameState.Status, hsMsg.GameState.Status)
 	}
 
 	logrus.WithField("handshake", logrus.Fields{
